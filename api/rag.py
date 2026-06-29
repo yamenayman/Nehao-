@@ -10,9 +10,17 @@ import re
 from typing import Tuple
 
 PROMPT_TEMPLATE = """\
-You are answering a recipe question. Use ONLY the numbered sources below.
-Cite each claim with the source number in square brackets, e.g. [1].
-If the sources do not contain the answer, say: I cannot answer this from the available sources.
+You are answering a recipe question using only the numbered sources below.
+Write one full sentence in plain English describing the answer, then add the citation number in square brackets at the end, e.g. [1].
+Never answer with only bracket numbers — always include the actual instructions in your own words.
+If the sources do not contain the answer, say exactly: I cannot answer this from the available sources.
+
+Example:
+Sources:
+[1] Slice the onions thinly before frying them in hot oil.
+[2] Boil the pasta in salted water for eight minutes.
+Question: How do I prepare onions?
+Answer: Slice the onions thinly, then fry them in hot oil [1].
 
 Sources:
 {sources}
@@ -22,6 +30,26 @@ Answer:"""
 
 SENTINEL = "I cannot answer this from the available sources"
 CITATION_PATTERN = re.compile(r"\[(\d+)\]")
+WORD_PATTERN = re.compile(r"[A-Za-z]{2,}")
+
+
+def is_low_information_answer(answer: str) -> bool:
+    """Detect answers like '[1]' or '[1]. [2].' that contain no real text."""
+    without_citations = CITATION_PATTERN.sub("", answer)
+    without_punctuation = re.sub(r"[\s\.,;:!\?\-—_()]+", "", without_citations)
+    return not WORD_PATTERN.search(without_punctuation)
+
+
+def source_sentence(text: str, max_chars: int = 240) -> str:
+    """Create a grounded fallback answer from the best retrieved source."""
+    compact = re.sub(r"\s+", " ", text).strip()
+    sentence_match = re.match(r"(.+?[.!?])(?:\s|$)", compact)
+    sentence = sentence_match.group(1) if sentence_match else compact
+
+    if len(sentence) > max_chars:
+        sentence = sentence[:max_chars].rsplit(" ", 1)[0].rstrip() + "."
+
+    return sentence
 
 
 def assemble_prompt(question: str, chunks: list[dict]) -> Tuple[str, dict[int, dict]]:
@@ -80,11 +108,21 @@ def compose_rag(question: str, embedder, weaviate_client, generator, k: int = 4)
         }
         for c in raw_query["data"]["Get"]["Chunk"]
     ]
+    retrieved = [r for r in retrieved if r["score"] >= 0.45]  # تجاهل المصادر الضعيفة
     if not retrieved:
         return {"answer": SENTINEL, "citations": [], "confidence": 0.0}
 
     prompt, numbered = assemble_prompt(question, retrieved)
-    raw = generator(prompt, max_new_tokens=256, do_sample=False)[0]["generated_text"]
+    raw = generator(
+        prompt,
+        max_new_tokens=256,
+        min_new_tokens=12,   # يمنع التوقف الفوري بعد توكن وحدة زي "[1]"
+        do_sample=False,
+    )[0]["generated_text"].strip()
+
+    if is_low_information_answer(raw):
+        raw = f"{source_sentence(retrieved[0]['text'])} [1]"
+
     citations = extract_citations(raw, numbered)
     if not citations:
         return {"answer": SENTINEL, "citations": [], "confidence": 0.0}
